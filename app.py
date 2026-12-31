@@ -3,6 +3,7 @@ import sqlite3
 import hashlib
 import hmac
 import time
+import json
 from pathlib import Path
 from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
@@ -13,13 +14,8 @@ import pandas as pd
 from num2words import num2words
 
 from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    Table,
-    TableStyle,
-    Image,
-    KeepTogether
+    SimpleDocTemplate, Paragraph, Spacer,
+    Table, TableStyle, Image, KeepTogether
 )
 from reportlab.lib import colors
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -36,6 +32,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 BASE = Path(__file__).resolve().parent
 DB = BASE / "ak_baticom.db"
 LOGO = BASE / "assets" / "logo.jpg"
+COMPANY_FILE = BASE / "company_settings.json"
 
 st.set_page_config(
     page_title="AK BATICOM ERP PRO",
@@ -43,7 +40,7 @@ st.set_page_config(
     layout="wide"
 )
 
-COMPANY = {
+COMPANY_DEFAULT = {
     "name": "EURL AK BATICOM",
     "activity": "ETB - TCE",
     "address": (
@@ -63,6 +60,7 @@ COMPANY = {
 
 st.markdown("""
 <style>
+
 .stApp,
 [data-testid="stAppViewContainer"] {
     background: #F3F6FA !important;
@@ -89,6 +87,32 @@ h1, h2, h3, h4 {
     color: white !important;
 }
 
+/* SIDEBAR ROUNDED MENU */
+
+[data-testid="stSidebar"]
+div[role="radiogroup"] label {
+    background: #24466B !important;
+    border: 1px solid #42617F !important;
+    border-radius: 14px !important;
+    padding: 11px 14px !important;
+    margin: 5px 0 !important;
+    transition: 0.2s ease;
+}
+
+[data-testid="stSidebar"]
+div[role="radiogroup"] label:hover {
+    background: #35618C !important;
+}
+
+[data-testid="stSidebar"]
+div[role="radiogroup"]
+label:has(input:checked) {
+    background: #8C681D !important;
+    border-color: #E3B94D !important;
+}
+
+/* INPUTS */
+
 [data-baseweb="input"],
 [data-baseweb="textarea"],
 [data-baseweb="select"] > div {
@@ -102,6 +126,7 @@ h1, h2, h3, h4 {
     background: white !important;
     color: #111827 !important;
     -webkit-text-fill-color: #111827 !important;
+    caret-color: #111827 !important;
 }
 
 [data-baseweb="select"] span {
@@ -118,11 +143,13 @@ h1, h2, h3, h4 {
     color: #111827 !important;
 }
 
+/* BUTTONS */
+
 .stButton button,
 .stFormSubmitButton button {
     background: #173B68 !important;
     color: white !important;
-    border-radius: 10px;
+    border-radius: 10px !important;
 }
 
 .stButton button:hover,
@@ -141,6 +168,16 @@ h1, h2, h3, h4 {
 [data-testid="stDataFrame"] {
     background: white;
 }
+
+.ak-footer {
+    margin-top: 55px;
+    padding: 22px 10px;
+    text-align: center;
+    border-top: 1px solid #CBD5E1;
+    color: #475569;
+    font-size: 13px;
+}
+
 </style>
 """, unsafe_allow_html=True)
 
@@ -166,7 +203,9 @@ def execute(sql, params=()):
 
 
 def initialize_database():
+
     with connect() as conn:
+
         conn.executescript("""
         CREATE TABLE IF NOT EXISTS clients (
             id INTEGER PRIMARY KEY,
@@ -193,7 +232,8 @@ def initialize_database():
             nom TEXT UNIQUE,
             fonction TEXT,
             type_salaire TEXT,
-            taux REAL
+            taux REAL,
+            telephone TEXT
         );
 
         CREATE TABLE IF NOT EXISTS materiaux (
@@ -323,10 +363,53 @@ def initialize_database():
             ancien_taux REAL,
             nouveau_taux REAL
         );
+
+        CREATE TABLE IF NOT EXISTS marches (
+            id INTEGER PRIMARY KEY,
+            projet_id INTEGER NOT NULL,
+            numero TEXT NOT NULL,
+            objet TEXT,
+            maitre_ouvrage TEXT,
+            tva REAL DEFAULT 9,
+            UNIQUE(projet_id, numero)
+        );
+
+        CREATE TABLE IF NOT EXISTS postes_marche (
+            id INTEGER PRIMARY KEY,
+            marche_id INTEGER NOT NULL,
+            lot TEXT,
+            designation TEXT NOT NULL,
+            unite TEXT,
+            qte_prevue REAL DEFAULT 0,
+            pu_ht REAL DEFAULT 0,
+            FOREIGN KEY(marche_id)
+                REFERENCES marches(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS situations_travaux (
+            id INTEGER PRIMARY KEY,
+            marche_id INTEGER NOT NULL,
+            numero INTEGER NOT NULL,
+            date_arrete TEXT NOT NULL,
+            avance REAL DEFAULT 0,
+            retenue REAL DEFAULT 0,
+            penalites REAL DEFAULT 0,
+            autres REAL DEFAULT 0,
+            UNIQUE(marche_id, numero)
+        );
+
+        CREATE TABLE IF NOT EXISTS quantites_situation (
+            id INTEGER PRIMARY KEY,
+            situation_id INTEGER NOT NULL,
+            poste_id INTEGER NOT NULL,
+            qte_mois REAL DEFAULT 0,
+            UNIQUE(situation_id, poste_id)
+        );
         """)
 
 
 def migrate_database():
+
     changes = {
         "clients": {
             "rc": "TEXT",
@@ -337,11 +420,16 @@ def migrate_database():
             "rc": "TEXT",
             "nif": "TEXT",
             "nis": "TEXT"
+        },
+        "employes": {
+            "telephone": "TEXT"
         }
     }
 
     with connect() as conn:
+
         for table, fields in changes.items():
+
             existing = {
                 row[1]
                 for row in conn.execute(
@@ -350,7 +438,9 @@ def migrate_database():
             }
 
             for field, field_type in fields.items():
+
                 if field not in existing:
+
                     conn.execute(
                         f"ALTER TABLE {table} "
                         f"ADD COLUMN {field} {field_type}"
@@ -362,6 +452,52 @@ migrate_database()
 
 
 # ==================================================
+# COMPANY SETTINGS
+# ==================================================
+
+def load_company():
+
+    company = COMPANY_DEFAULT.copy()
+
+    if COMPANY_FILE.exists():
+
+        try:
+
+            saved = json.loads(
+                COMPANY_FILE.read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            if isinstance(saved, dict):
+
+                for key in company:
+
+                    if key in saved:
+                        company[key] = str(saved[key])
+
+        except (OSError, ValueError):
+            pass
+
+    return company
+
+
+COMPANY = load_company()
+
+
+def save_company():
+
+    COMPANY_FILE.write_text(
+        json.dumps(
+            COMPANY,
+            ensure_ascii=False,
+            indent=4
+        ),
+        encoding="utf-8"
+    )
+
+
+# ==================================================
 # UTILITIES
 # ==================================================
 
@@ -370,6 +506,7 @@ def money(value):
 
 
 def options(table):
+
     allowed = {
         "clients", "fournisseurs", "employes",
         "materiaux", "materiel", "projets"
@@ -389,6 +526,7 @@ def options(table):
 
 
 def choose(label, table, key):
+
     values = options(table)
 
     selected = st.selectbox(
@@ -401,6 +539,7 @@ def choose(label, table, key):
 
 
 def export_excel(data, filename):
+
     if data.empty:
         return
 
@@ -410,6 +549,7 @@ def export_excel(data, filename):
         buffer,
         engine="openpyxl"
     ) as writer:
+
         data.to_excel(
             writer,
             index=False,
@@ -427,11 +567,19 @@ def export_excel(data, filename):
     )
 
 
+UNITES = [
+    "U", "M", "ML", "M²", "M³",
+    "KG", "T", "L", "H", "J",
+    "ENS", "FORFAIT"
+]
+
+
 # ==================================================
 # TOTAL TTC EN LETTRES
 # ==================================================
 
 def montant_en_lettres(total_ttc):
+
     montant = Decimal(str(total_ttc)).quantize(
         Decimal("0.01"),
         rounding=ROUND_HALF_UP
@@ -451,6 +599,7 @@ def montant_en_lettres(total_ttc):
     resultat = f"{texte} {devise}"
 
     if centimes:
+
         centimes_texte = num2words(
             centimes,
             lang="fr"
@@ -474,6 +623,7 @@ def montant_en_lettres(total_ttc):
 # ==================================================
 
 def setup_pdf_fonts():
+
     candidates = [
         Path("C:/Windows/Fonts/arial.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
@@ -524,6 +674,7 @@ def generate_pdf(
     document_type="FACTURE",
     document_date=None
 ):
+
     font, bold_font = setup_pdf_fonts()
 
     buffer = BytesIO()
@@ -531,10 +682,10 @@ def generate_pdf(
     document = SimpleDocTemplate(
         buffer,
         pagesize=A4,
-        rightMargin=16 * mm,
-        leftMargin=16 * mm,
-        topMargin=15 * mm,
-        bottomMargin=17 * mm
+        rightMargin=8 * mm,
+        leftMargin=8 * mm,
+        topMargin=8 * mm,
+        bottomMargin=18 * mm
     )
 
     navy = colors.HexColor("#142D4E")
@@ -548,8 +699,7 @@ def generate_pdf(
         fontName=bold_font,
         fontSize=15,
         leading=19,
-        textColor=navy,
-        spaceAfter=5
+        textColor=navy
     ))
 
     styles.add(ParagraphStyle(
@@ -564,8 +714,7 @@ def generate_pdf(
         name="AKSmall",
         fontName=font,
         fontSize=7.2,
-        leading=11,
-        textColor=navy
+        leading=11
     ))
 
     styles.add(ParagraphStyle(
@@ -599,20 +748,25 @@ def generate_pdf(
         ("NIS", COMPANY["nis"]),
         ("BP", COMPANY["bp"])
     ]:
+
         company_details.append(
             Paragraph(
-                f"<b>{label} :</b> {escape(str(value))}",
+                f"<b>{label} :</b> "
+                f"{escape(str(value))}",
                 styles["AKText"]
             )
         )
 
     if LOGO.exists():
+
         logo_content = Image(
             str(LOGO),
-            width=48 * mm,
-            height=48 * mm
+            width=54 * mm,
+            height=54 * mm
         )
+
     else:
+
         logo_content = Paragraph(
             "AK BATICOM",
             styles["AKTitle"]
@@ -620,7 +774,7 @@ def generate_pdf(
 
     header = Table(
         [[logo_content, company_details]],
-        colWidths=[52 * mm, 123 * mm]
+        colWidths=[62 * mm, 132 * mm]
     )
 
     header.setStyle(TableStyle([
@@ -639,7 +793,7 @@ def generate_pdf(
 
     heading = Table(
         [[document_type, str(number)]],
-        colWidths=[100 * mm, 75 * mm]
+        colWidths=[105 * mm, 85 * mm]
     )
 
     heading.setStyle(TableStyle([
@@ -653,13 +807,20 @@ def generate_pdf(
     elements.append(heading)
     elements.append(Spacer(1, 12))
 
+    date_style = ParagraphStyle(
+    name="AKDateRight",
+    parent=styles["AKText"],
+    alignment=2
+)
+
     elements.append(
-        Paragraph(
-            f"<b>Date :</b> "
-            f"{escape(str(document_date or date.today()))}",
-            styles["AKText"]
-        )
+    Paragraph(
+        f"<b>Date :</b> "
+        f"{escape(str(document_date or date.today()))}",
+        date_style
     )
+)
+
 
     elements.append(Spacer(1, 7))
 
@@ -687,9 +848,11 @@ def generate_pdf(
         ("NIF", "nif"),
         ("NIS", "nis")
     ]:
+
         value = client.get(key, "")
 
         if value is not None and str(value).strip():
+
             elements.append(
                 Paragraph(
                     f"<b>{label} :</b> "
@@ -711,6 +874,7 @@ def generate_pdf(
     ]]
 
     for row in rows:
+
         table_data.append([
             Paragraph(
                 escape(str(row["Désignation"])),
@@ -725,11 +889,11 @@ def generate_pdf(
     items_table = Table(
         table_data,
         colWidths=[
-            75 * mm,
+            85 * mm,
             20 * mm,
-            18 * mm,
-            30 * mm,
-            32 * mm
+            20 * mm,
+            32 * mm,
+            33 * mm
         ],
         repeatRows=1
     )
@@ -776,8 +940,6 @@ def generate_pdf(
 
     # TOTAL TTC IN WORDS
 
-    montant_texte = montant_en_lettres(total_ttc)
-
     phrase = (
         "Arrêtée la présente facture à la somme de :"
         if document_type == "FACTURE"
@@ -789,7 +951,7 @@ def generate_pdf(
             Paragraph(phrase, styles["AKText"]),
             Spacer(1, 5),
             Paragraph(
-                escape(montant_texte),
+                escape(montant_en_lettres(total_ttc)),
                 styles["AKAmount"]
             )
         ])
@@ -804,10 +966,15 @@ def generate_pdf(
         )
     )
 
+    # FOOTER ON EVERY PDF PAGE
+
     def footer(canvas, doc):
+
         canvas.saveState()
 
         canvas.setStrokeColor(gold)
+        canvas.setLineWidth(0.8)
+
         canvas.line(
             16 * mm,
             14 * mm,
@@ -822,6 +989,12 @@ def generate_pdf(
             105 * mm,
             10 * mm,
             "EURL AK BATICOM | ETB - TCE | BLIDA"
+        )
+
+        canvas.drawRightString(
+            194 * mm,
+            10 * mm,
+            f"Page {doc.page}"
         )
 
         canvas.restoreState()
@@ -849,29 +1022,48 @@ if "locked_until" not in st.session_state:
     st.session_state.locked_until = 0
 
 
+def verify_secret(password):
+
+    try:
+
+        salt = bytes.fromhex(
+            st.secrets["password_salt"]
+        )
+
+        expected = bytes.fromhex(
+            st.secrets["password_hash"]
+        )
+
+        calculated = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            salt,
+            600000
+        )
+
+        return hmac.compare_digest(
+            calculated,
+            expected
+        )
+
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
 def login_page():
+
     col1, col2, col3 = st.columns([1, 1.5, 1])
 
     with col2:
+
         if LOGO.exists():
             st.image(str(LOGO), width=220)
 
         st.title("AK BATICOM ERP PRO")
         st.caption("Espace privé du Directeur")
 
-        try:
-            salt = bytes.fromhex(
-                st.secrets["password_salt"]
-            )
-
-            expected = bytes.fromhex(
-                st.secrets["password_hash"]
-            )
-        except Exception:
-            st.error("Code secret non configuré.")
-            st.stop()
-
         with st.form("login_form"):
+
             password = st.text_input(
                 "Code secret",
                 type="password"
@@ -883,29 +1075,32 @@ def login_page():
             )
 
         if submitted:
+
             if time.time() < st.session_state.locked_until:
-                st.error("Accès temporairement bloqué.")
-            else:
-                calculated = hashlib.pbkdf2_hmac(
-                    "sha256",
-                    password.encode("utf-8"),
-                    salt,
-                    600000
+
+                st.error(
+                    "Accès temporairement bloqué."
                 )
 
-                if hmac.compare_digest(calculated, expected):
-                    st.session_state.authenticated = True
-                    st.session_state.failed_attempts = 0
-                    st.rerun()
-                else:
-                    st.session_state.failed_attempts += 1
-                    st.error("Code secret incorrect.")
+            elif verify_secret(password):
 
-                    if st.session_state.failed_attempts >= 5:
-                        st.session_state.locked_until = (
-                            time.time() + 300
-                        )
-                        st.session_state.failed_attempts = 0
+                st.session_state.authenticated = True
+                st.session_state.failed_attempts = 0
+
+                st.rerun()
+
+            else:
+
+                st.session_state.failed_attempts += 1
+                st.error("Code secret incorrect.")
+
+                if st.session_state.failed_attempts >= 5:
+
+                    st.session_state.locked_until = (
+                        time.time() + 300
+                    )
+
+                    st.session_state.failed_attempts = 0
 
     st.stop()
 
@@ -919,6 +1114,7 @@ if not st.session_state.authenticated:
 # ==================================================
 
 with st.sidebar:
+
     if LOGO.exists():
         st.image(str(LOGO), width=160)
 
@@ -943,12 +1139,14 @@ with st.sidebar:
             "Factures",
             "Devis",
             "Paiements",
+            "Situations de Travaux",
             "Rapports",
             "Paramètres"
         ]
     )
 
     if st.button("Déconnexion"):
+
         st.session_state.authenticated = False
         st.rerun()
 
@@ -959,7 +1157,7 @@ st.divider()
 
 
 # ==================================================
-# DELETE FUNCTIONS
+# SAFE DELETE
 # ==================================================
 
 RELATIONS = {
@@ -987,7 +1185,8 @@ RELATIONS = {
         ("depenses", "projet_id"),
         ("factures", "projet_id"),
         ("devis", "projet_id"),
-        ("mouvements_stock", "projet_id")
+        ("mouvements_stock", "projet_id"),
+        ("marches", "projet_id")
     ]
 }
 
@@ -998,6 +1197,7 @@ def delete_record(table, record_id):
         return False
 
     try:
+
         with connect() as conn:
 
             for child_table, field in RELATIONS[table]:
@@ -1026,32 +1226,53 @@ def delete_record(table, record_id):
 
 
 def delete_interface(table, key):
+
     record_id = choose(
         "Sélectionner",
         table,
         f"{key}_delete"
     )
 
-    if record_id:
-        confirm = st.checkbox(
-            "Je confirme la suppression",
-            key=f"{key}_confirm"
-        )
+    if not record_id:
+        return
 
-        if st.button(
-            "Supprimer définitivement",
-            key=f"{key}_delete_button"
-        ):
-            if not confirm:
-                st.warning("Veuillez confirmer.")
-            elif delete_record(table, record_id):
-                st.success("Enregistrement supprimé.")
-                st.rerun()
-            else:
-                st.error(
-                    "Suppression impossible : "
-                    "cet élément possède des opérations liées."
-                )
+    password = st.text_input(
+        "Code secret du Directeur",
+        type="password",
+        key=f"{key}_password"
+    )
+
+    confirm = st.checkbox(
+        "Je confirme la suppression",
+        key=f"{key}_confirm"
+    )
+
+    if st.button(
+        "Supprimer définitivement",
+        key=f"{key}_delete_button"
+    ):
+
+        if not verify_secret(password):
+
+            st.error("Code secret incorrect.")
+
+        elif not confirm:
+
+            st.warning("Veuillez confirmer.")
+
+        elif delete_record(table, record_id):
+
+            st.success("Enregistrement supprimé.")
+            st.rerun()
+
+        else:
+
+            st.error(
+                "Suppression impossible : "
+                "des opérations sont liées. "
+                "Conservez cet élément pour "
+                "préserver les historiques."
+            )
 
 
 # ==================================================
@@ -1059,6 +1280,7 @@ def delete_interface(table, key):
 # ==================================================
 
 if menu == "Tableau de bord":
+
     cols = st.columns(4)
 
     for col, table, label in zip(
@@ -1066,6 +1288,7 @@ if menu == "Tableau de bord":
         ["clients", "employes", "projets", "factures"],
         ["Clients", "Employés", "Projets", "Factures"]
     ):
+
         count = query(
             f"SELECT COUNT(*) FROM {table}"
         ).iloc[0, 0]
@@ -1089,13 +1312,14 @@ if menu == "Tableau de bord":
 # ==================================================
 
 elif menu in ["Clients", "Fournisseurs"]:
+
     table = (
-        "clients"
-        if menu == "Clients"
+        "clients" if menu == "Clients"
         else "fournisseurs"
     )
 
     with st.form(f"add_{table}", clear_on_submit=True):
+
         nom = st.text_input("Nom / Raison sociale")
         telephone = st.text_input("Téléphone")
         adresse = st.text_input("Adresse")
@@ -1104,10 +1328,14 @@ elif menu in ["Clients", "Fournisseurs"]:
         nis = st.text_input("NIS")
 
         if st.form_submit_button("Enregistrer"):
+
             if not nom.strip():
                 st.error("Nom obligatoire.")
+
             else:
+
                 try:
+
                     execute(
                         f"""
                         INSERT INTO {table}
@@ -1123,7 +1351,9 @@ elif menu in ["Clients", "Fournisseurs"]:
                             nis
                         )
                     )
+
                     st.rerun()
+
                 except sqlite3.IntegrityError:
                     st.error("Nom déjà enregistré.")
 
@@ -1134,6 +1364,7 @@ elif menu in ["Clients", "Fournisseurs"]:
     search = st.text_input("Recherche")
 
     if search:
+
         data = data[
             data.nom.str.contains(
                 search,
@@ -1152,6 +1383,7 @@ elif menu in ["Clients", "Fournisseurs"]:
     export_excel(data, table)
 
     with st.expander("Modifier"):
+
         record_id = choose(
             "Sélectionner",
             table,
@@ -1159,39 +1391,44 @@ elif menu in ["Clients", "Fournisseurs"]:
         )
 
         if record_id:
+
             record = query(
                 f"SELECT * FROM {table} WHERE id=?",
                 (record_id,)
             ).iloc[0]
 
             with st.form(f"update_{table}"):
+
                 new_name = st.text_input(
-                    "Nom",
-                    value=record.nom
+                    "Nom", value=record.nom
                 )
+
                 new_phone = st.text_input(
                     "Téléphone",
                     value=record.telephone or ""
                 )
+
                 new_address = st.text_input(
                     "Adresse",
                     value=record.adresse or ""
                 )
+
                 new_rc = st.text_input(
-                    "RC",
-                    value=record.rc or ""
+                    "RC", value=record.rc or ""
                 )
+
                 new_nif = st.text_input(
-                    "NIF",
-                    value=record.nif or ""
+                    "NIF", value=record.nif or ""
                 )
+
                 new_nis = st.text_input(
-                    "NIS",
-                    value=record.nis or ""
+                    "NIS", value=record.nis or ""
                 )
 
                 if st.form_submit_button("Modifier"):
+
                     try:
+
                         execute(
                             f"""
                             UPDATE {table}
@@ -1209,7 +1446,9 @@ elif menu in ["Clients", "Fournisseurs"]:
                                 record_id
                             )
                         )
+
                         st.rerun()
+
                     except sqlite3.IntegrityError:
                         st.error("Nom déjà utilisé.")
 
@@ -1222,35 +1461,47 @@ elif menu in ["Clients", "Fournisseurs"]:
 # ==================================================
 
 elif menu == "Employés":
+
     with st.form("employee_form"):
+
         nom = st.text_input("Nom et prénom")
         fonction = st.text_input("Fonction")
+        telephone = st.text_input("Téléphone")
+
         salary_type = st.selectbox(
             "Type de rémunération",
             ["Journalier", "Mensuel"]
         )
+
         taux = st.number_input(
             "Taux / Salaire (DA)",
             min_value=0.0
         )
 
         if st.form_submit_button("Ajouter"):
+
             if nom.strip():
+
                 try:
+
                     execute(
                         """
                         INSERT INTO employes
-                        (nom, fonction, type_salaire, taux)
-                        VALUES (?, ?, ?, ?)
+                        (nom, fonction, telephone,
+                         type_salaire, taux)
+                        VALUES (?, ?, ?, ?, ?)
                         """,
                         (
                             nom.strip(),
                             fonction,
+                            telephone,
                             salary_type,
                             taux
                         )
                     )
+
                     st.rerun()
+
                 except sqlite3.IntegrityError:
                     st.error("Employé déjà existant.")
 
@@ -1263,9 +1514,11 @@ elif menu == "Employés":
         hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "employes")
 
     with st.expander("Modifier un employé"):
+
         employee_id = choose(
             "Employé",
             "employes",
@@ -1273,20 +1526,28 @@ elif menu == "Employés":
         )
 
         if employee_id:
+
             record = query(
                 "SELECT * FROM employes WHERE id=?",
                 (employee_id,)
             ).iloc[0]
 
             with st.form("edit_employee"):
+
                 new_name = st.text_input(
-                    "Nom",
-                    value=record.nom
+                    "Nom", value=record.nom
                 )
+
                 new_job = st.text_input(
                     "Fonction",
                     value=record.fonction or ""
                 )
+
+                new_phone = st.text_input(
+                    "Téléphone",
+                    value=record.telephone or ""
+                )
+
                 new_rate = st.number_input(
                     "Salaire / Taux",
                     value=float(record.taux or 0),
@@ -1294,9 +1555,13 @@ elif menu == "Employés":
                 )
 
                 if st.form_submit_button("Enregistrer"):
+
                     try:
+
                         with connect() as conn:
+
                             if new_rate != float(record.taux or 0):
+
                                 conn.execute(
                                     """
                                     INSERT INTO historique_salaires
@@ -1315,17 +1580,21 @@ elif menu == "Employés":
                             conn.execute(
                                 """
                                 UPDATE employes
-                                SET nom=?, fonction=?, taux=?
+                                SET nom=?, fonction=?,
+                                    telephone=?, taux=?
                                 WHERE id=?
                                 """,
                                 (
                                     new_name,
                                     new_job,
+                                    new_phone,
                                     new_rate,
                                     employee_id
                                 )
                             )
+
                         st.rerun()
+
                     except sqlite3.IntegrityError:
                         st.error("Nom déjà utilisé.")
 
@@ -1338,34 +1607,42 @@ elif menu == "Employés":
 # ==================================================
 
 elif menu in ["Matériaux", "Matériel"]:
+
     table = (
-        "materiaux"
-        if menu == "Matériaux"
+        "materiaux" if menu == "Matériaux"
         else "materiel"
     )
 
     with st.form(f"add_{table}"):
+
         nom = st.text_input("Nom")
+
         detail = st.text_input(
             "Unité" if table == "materiaux"
             else "Référence"
         )
+
         prix = st.number_input(
-            "Prix (DA)",
-            min_value=0.0
+            "Prix (DA)", min_value=0.0
         )
 
         etat = None
+
         if table == "materiel":
+
             etat = st.selectbox(
                 "État",
                 ["Disponible", "En service", "En réparation"]
             )
 
         if st.form_submit_button("Ajouter"):
+
             if nom.strip():
+
                 try:
+
                     if table == "materiaux":
+
                         execute(
                             """
                             INSERT INTO materiaux
@@ -1374,7 +1651,9 @@ elif menu in ["Matériaux", "Matériel"]:
                             """,
                             (nom.strip(), detail, prix)
                         )
+
                     else:
+
                         execute(
                             """
                             INSERT INTO materiel
@@ -1383,7 +1662,9 @@ elif menu in ["Matériaux", "Matériel"]:
                             """,
                             (nom.strip(), detail, etat, prix)
                         )
+
                     st.rerun()
+
                 except sqlite3.IntegrityError:
                     st.error("Nom déjà existant.")
 
@@ -1392,7 +1673,9 @@ elif menu in ["Matériaux", "Matériel"]:
     )
 
     search = st.text_input("Recherche / Suggestions")
+
     if search:
+
         data = data[
             data.nom.str.contains(
                 search,
@@ -1407,9 +1690,11 @@ elif menu in ["Matériaux", "Matériel"]:
         hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, table)
 
     with st.expander("Modifier"):
+
         record_id = choose(
             "Sélectionner",
             table,
@@ -1417,16 +1702,18 @@ elif menu in ["Matériaux", "Matériel"]:
         )
 
         if record_id:
+
             record = query(
                 f"SELECT * FROM {table} WHERE id=?",
                 (record_id,)
             ).iloc[0]
 
             with st.form(f"update_{table}"):
+
                 new_name = st.text_input(
-                    "Nom",
-                    value=record.nom
+                    "Nom", value=record.nom
                 )
+
                 new_price = st.number_input(
                     "Prix",
                     value=float(record.prix or 0),
@@ -1434,20 +1721,20 @@ elif menu in ["Matériaux", "Matériel"]:
                 )
 
                 if st.form_submit_button("Modifier"):
+
                     try:
+
                         execute(
                             f"""
                             UPDATE {table}
                             SET nom=?, prix=?
                             WHERE id=?
                             """,
-                            (
-                                new_name,
-                                new_price,
-                                record_id
-                            )
+                            (new_name, new_price, record_id)
                         )
+
                         st.rerun()
+
                     except sqlite3.IntegrityError:
                         st.error("Nom déjà utilisé.")
 
@@ -1460,43 +1747,46 @@ elif menu in ["Matériaux", "Matériel"]:
 # ==================================================
 
 elif menu == "Salaires":
+
     st.warning(
         "Calcul indicatif. Ce module ne remplace "
         "pas un bulletin de paie légal."
     )
 
     employee_id = choose(
-        "Employé",
-        "employes",
-        "salary_employee"
+        "Employé", "employes", "salary_employee"
     )
 
     with st.form("salary_form"):
+
         periode = st.text_input(
             "Période",
             value=date.today().strftime("%Y-%m")
         )
+
         jours = st.number_input(
-            "Jours travaillés",
-            min_value=0.0
+            "Jours travaillés", min_value=0.0
         )
+
         avances = st.number_input(
-            "Avances",
-            min_value=0.0
+            "Avances", min_value=0.0
         )
+
         primes = st.number_input(
-            "Primes",
-            min_value=0.0
+            "Primes", min_value=0.0
         )
 
         if st.form_submit_button("Enregistrer"):
+
             if employee_id:
+
                 employee = query(
                     "SELECT * FROM employes WHERE id=?",
                     (employee_id,)
                 ).iloc[0]
 
                 base = float(employee.taux or 0)
+
                 if employee.type_salaire == "Journalier":
                     base *= jours
 
@@ -1510,14 +1800,11 @@ elif menu == "Salaires":
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        employee_id,
-                        periode,
-                        jours,
-                        avances,
-                        primes,
-                        montant
+                        employee_id, periode, jours,
+                        avances, primes, montant
                     )
                 )
+
                 st.rerun()
 
     data = query("""
@@ -1529,10 +1816,10 @@ elif menu == "Salaires":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "salaires")
 
 
@@ -1541,39 +1828,41 @@ elif menu == "Salaires":
 # ==================================================
 
 elif menu == "Projets":
+
     with st.form("project_form"):
+
         nom = st.text_input("Nom du projet")
+
         client_id = choose(
-            "Client",
-            "clients",
-            "project_client"
+            "Client", "clients", "project_client"
         )
+
         budget = st.number_input(
-            "Budget (DA)",
-            min_value=0.0
+            "Budget (DA)", min_value=0.0
         )
+
         statut = st.selectbox(
             "Statut",
             ["En cours", "Planifié", "Terminé", "Suspendu"]
         )
 
         if st.form_submit_button("Ajouter"):
+
             if nom.strip():
+
                 try:
+
                     execute(
                         """
                         INSERT INTO projets
                         (nom, client_id, budget, statut)
                         VALUES (?, ?, ?, ?)
                         """,
-                        (
-                            nom.strip(),
-                            client_id,
-                            budget,
-                            statut
-                        )
+                        (nom.strip(), client_id, budget, statut)
                     )
+
                     st.rerun()
+
                 except sqlite3.IntegrityError:
                     st.error("Projet déjà existant.")
 
@@ -1586,30 +1875,31 @@ elif menu == "Projets":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "projets")
 
     with st.expander("Modifier"):
+
         project_id = choose(
-            "Projet",
-            "projets",
-            "project_edit"
+            "Projet", "projets", "project_edit"
         )
 
         if project_id:
+
             record = query(
                 "SELECT * FROM projets WHERE id=?",
                 (project_id,)
             ).iloc[0]
 
             with st.form("edit_project"):
+
                 new_name = st.text_input(
-                    "Nom",
-                    value=record.nom
+                    "Nom", value=record.nom
                 )
+
                 new_budget = st.number_input(
                     "Budget",
                     value=float(record.budget or 0),
@@ -1617,10 +1907,8 @@ elif menu == "Projets":
                 )
 
                 statuses = [
-                    "En cours",
-                    "Planifié",
-                    "Terminé",
-                    "Suspendu"
+                    "En cours", "Planifié",
+                    "Terminé", "Suspendu"
                 ]
 
                 new_status = st.selectbox(
@@ -1628,13 +1916,14 @@ elif menu == "Projets":
                     statuses,
                     index=(
                         statuses.index(record.statut)
-                        if record.statut in statuses
-                        else 0
+                        if record.statut in statuses else 0
                     )
                 )
 
                 if st.form_submit_button("Enregistrer"):
+
                     try:
+
                         execute(
                             """
                             UPDATE projets
@@ -1642,13 +1931,13 @@ elif menu == "Projets":
                             WHERE id=?
                             """,
                             (
-                                new_name,
-                                new_budget,
-                                new_status,
-                                project_id
+                                new_name, new_budget,
+                                new_status, project_id
                             )
                         )
+
                         st.rerun()
+
                     except sqlite3.IntegrityError:
                         st.error("Nom déjà utilisé.")
 
@@ -1661,42 +1950,41 @@ elif menu == "Projets":
 # ==================================================
 
 elif menu == "Achats":
+
     material_id = choose(
-        "Matériau",
-        "materiaux",
-        "purchase_material"
+        "Matériau", "materiaux", "purchase_material"
     )
+
     supplier_id = choose(
-        "Fournisseur",
-        "fournisseurs",
-        "purchase_supplier"
+        "Fournisseur", "fournisseurs", "purchase_supplier"
     )
+
     project_id = choose(
-        "Projet",
-        "projets",
-        "purchase_project"
+        "Projet", "projets", "purchase_project"
     )
 
     with st.form("purchase_form"):
+
         purchase_date = st.date_input("Date")
+
         quantity = st.number_input(
-            "Quantité",
-            min_value=0.01,
-            value=1.0
+            "Quantité", min_value=0.01, value=1.0
         )
+
         price = st.number_input(
-            "Prix unitaire",
-            min_value=0.0
+            "Prix unitaire", min_value=0.0
         )
 
         st.metric(
-            "Montant",
-            money(quantity * price)
+            "Montant", money(quantity * price)
         )
 
         if st.form_submit_button("Enregistrer"):
+
             if material_id:
+
                 with connect() as conn:
+
                     conn.execute(
                         """
                         INSERT INTO achats
@@ -1706,23 +1994,19 @@ elif menu == "Achats":
                         """,
                         (
                             purchase_date.isoformat(),
-                            material_id,
-                            supplier_id,
-                            project_id,
-                            quantity,
-                            price,
-                            quantity * price
+                            material_id, supplier_id, project_id,
+                            quantity, price, quantity * price
                         )
                     )
 
                     conn.execute(
                         """
-                        UPDATE materiaux
-                        SET prix=?
+                        UPDATE materiaux SET prix=?
                         WHERE id=?
                         """,
                         (price, material_id)
                     )
+
                 st.rerun()
 
     data = query("""
@@ -1737,10 +2021,10 @@ elif menu == "Achats":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "achats")
 
 
@@ -1749,22 +2033,24 @@ elif menu == "Achats":
 # ==================================================
 
 elif menu == "Dépenses":
+
     project_id = choose(
-        "Projet",
-        "projets",
-        "expense_project"
+        "Projet", "projets", "expense_project"
     )
 
     with st.form("expense_form"):
+
         expense_date = st.date_input("Date")
         label = st.text_input("Libellé")
+
         amount = st.number_input(
-            "Montant",
-            min_value=0.0
+            "Montant", min_value=0.0
         )
 
         if st.form_submit_button("Enregistrer"):
+
             if label.strip():
+
                 execute(
                     """
                     INSERT INTO depenses
@@ -1773,11 +2059,10 @@ elif menu == "Dépenses":
                     """,
                     (
                         expense_date.isoformat(),
-                        label,
-                        project_id,
-                        amount
+                        label, project_id, amount
                     )
                 )
+
                 st.rerun()
 
     data = query(
@@ -1785,10 +2070,10 @@ elif menu == "Dépenses":
     )
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "depenses")
 
 
@@ -1797,42 +2082,40 @@ elif menu == "Dépenses":
 # ==================================================
 
 elif menu == "Stock":
+
     material_id = choose(
-        "Matériau",
-        "materiaux",
-        "stock_material"
+        "Matériau", "materiaux", "stock_material"
     )
+
     project_id = choose(
-        "Projet",
-        "projets",
-        "stock_project"
+        "Projet", "projets", "stock_project"
     )
 
     with st.form("stock_form"):
+
         movement_date = st.date_input("Date")
+
         movement_type = st.selectbox(
-            "Type",
-            ["Entrée", "Sortie"]
+            "Type", ["Entrée", "Sortie"]
         )
+
         quantity = st.number_input(
-            "Quantité",
-            min_value=0.01,
-            value=1.0
+            "Quantité", min_value=0.01, value=1.0
         )
+
         note = st.text_input("Note")
 
         if st.form_submit_button("Enregistrer"):
+
             if material_id:
+
                 balance = float(
                     query(
                         """
                         SELECT COALESCE(
                             SUM(
-                                CASE
-                                    WHEN type='Entrée'
-                                    THEN quantite
-                                    ELSE -quantite
-                                END
+                                CASE WHEN type='Entrée'
+                                THEN quantite ELSE -quantite END
                             ), 0
                         ) AS solde
                         FROM mouvements_stock
@@ -1846,8 +2129,11 @@ elif menu == "Stock":
                     movement_type == "Sortie"
                     and quantity > balance
                 ):
+
                     st.error("Stock insuffisant.")
+
                 else:
+
                     execute(
                         """
                         INSERT INTO mouvements_stock
@@ -1859,24 +2145,18 @@ elif menu == "Stock":
                             material_id,
                             movement_date.isoformat(),
                             movement_type,
-                            quantity,
-                            project_id,
-                            note
+                            quantity, project_id, note
                         )
                     )
+
                     st.rerun()
 
     data = query("""
         SELECT m.nom,
-               COALESCE(
-                   SUM(
-                       CASE
-                           WHEN s.type='Entrée'
-                           THEN s.quantite
-                           ELSE -s.quantite
-                       END
-                   ), 0
-               ) AS stock
+               COALESCE(SUM(
+                   CASE WHEN s.type='Entrée'
+                   THEN s.quantite ELSE -s.quantite END
+               ), 0) AS stock
         FROM materiaux m
         LEFT JOIN mouvements_stock s
             ON s.materiau_id=m.id
@@ -1884,10 +2164,10 @@ elif menu == "Stock":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "stock")
 
 
@@ -1896,22 +2176,24 @@ elif menu == "Stock":
 # ==================================================
 
 elif menu == "Entretien":
+
     equipment_id = choose(
-        "Matériel",
-        "materiel",
-        "maintenance_equipment"
+        "Matériel", "materiel", "maintenance_equipment"
     )
 
     with st.form("maintenance_form"):
+
         maintenance_date = st.date_input("Date")
         description = st.text_input("Description")
+
         cost = st.number_input(
-            "Coût",
-            min_value=0.0
+            "Coût", min_value=0.0
         )
 
         if st.form_submit_button("Enregistrer"):
+
             if equipment_id and description.strip():
+
                 execute(
                     """
                     INSERT INTO entretiens
@@ -1921,10 +2203,10 @@ elif menu == "Entretien":
                     (
                         equipment_id,
                         maintenance_date.isoformat(),
-                        description,
-                        cost
+                        description, cost
                     )
                 )
+
                 st.rerun()
 
     data = query("""
@@ -1936,18 +2218,18 @@ elif menu == "Entretien":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "entretien")
 
 
 # ==================================================
-# FACTURES / DEVIS
-# ==================================================
+# FACTURES / ================================
 
 elif menu in ["Factures", "Devis"]:
+
     is_invoice = menu == "Factures"
 
     document_table = (
@@ -1955,26 +2237,22 @@ elif menu in ["Factures", "Devis"]:
     )
 
     line_table = (
-        "lignes_facture"
-        if is_invoice
+        "lignes_facture" if is_invoice
         else "lignes_devis"
     )
 
     foreign_key = (
-        "facture_id"
-        if is_invoice
+        "facture_id" if is_invoice
         else "devis_id"
     )
 
     client_id = choose(
-        "Client",
-        "clients",
+        "Client", "clients",
         f"{document_table}_client"
     )
 
     project_id = choose(
-        "Projet",
-        "projets",
+        "Projet", "projets",
         f"{document_table}_project"
     )
 
@@ -2007,25 +2285,41 @@ elif menu in ["Factures", "Devis"]:
         key=f"{document_table}_tva"
     )
 
-    initial = pd.DataFrame([
-        {
-            "Désignation": "",
-            "Unité": "U",
-            "Quantité": 1.0,
-            "Prix HT": 0.0
-        }
-    ])
+    initial = pd.DataFrame([{
+        "Désignation": "",
+        "Unité": "U",
+        "Quantité": 1.0,
+        "Prix HT": 0.0
+    }])
 
     edited = st.data_editor(
         initial,
         num_rows="dynamic",
         use_container_width=True,
+        column_config={
+            "Unité": st.column_config.SelectboxColumn(
+                "Unité",
+                options=UNITES,
+                required=True
+            ),
+            "Quantité": st.column_config.NumberColumn(
+                "Quantité",
+                min_value=0.0,
+                format="%.2f"
+            ),
+            "Prix HT": st.column_config.NumberColumn(
+                "Prix HT",
+                min_value=0.0,
+                format="%.2f"
+            )
+        },
         key=f"{document_table}_editor"
     )
 
     rows = []
 
     for _, item in edited.iterrows():
+
         designation = str(
             item["Désignation"]
         ).strip()
@@ -2037,15 +2331,17 @@ elif menu in ["Factures", "Devis"]:
             continue
 
         try:
+
             quantity = max(
-                0,
-                float(item["Quantité"])
+                0, float(item["Quantité"])
             )
+
             price = max(
-                0,
-                float(item["Prix HT"])
+                0, float(item["Prix HT"])
             )
+
         except (ValueError, TypeError):
+
             st.error("Quantité ou prix incorrect.")
             st.stop()
 
@@ -2058,35 +2354,33 @@ elif menu in ["Factures", "Devis"]:
         })
 
     total_ht = sum(
-        row["Montant"]
-        for row in rows
+        row["Montant"] for row in rows
     )
 
     total_ttc = total_ht * (1 + tva / 100)
 
     col1, col2 = st.columns(2)
+
     col1.metric("Total HT", money(total_ht))
     col2.metric("Total TTC", money(total_ttc))
 
     if rows:
+
         st.info(
             "Montant TTC en lettres : "
             + montant_en_lettres(total_ttc)
         )
 
     if rows and client_id:
+
         client = query(
             "SELECT * FROM clients WHERE id=?",
             (client_id,)
         ).iloc[0].to_dict()
 
         pdf = generate_pdf(
-            number,
-            client,
-            rows,
-            total_ht,
-            tva,
-            total_ttc,
+            number, client, rows,
+            total_ht, tva, total_ttc,
             "FACTURE" if is_invoice else "DEVIS",
             document_date.isoformat()
         )
@@ -2108,13 +2402,19 @@ elif menu in ["Factures", "Devis"]:
         type="primary",
         key=f"save_{document_table}"
     ):
+
         if not client_id or not rows or not number.strip():
+
             st.error(
                 "Client, numéro et lignes obligatoires."
             )
+
         else:
+
             try:
+
                 with connect() as conn:
+
                     cursor = conn.execute(
                         f"""
                         INSERT INTO {document_table}
@@ -2125,17 +2425,15 @@ elif menu in ["Factures", "Devis"]:
                         (
                             number,
                             document_date.isoformat(),
-                            client_id,
-                            project_id,
-                            tva,
-                            total_ht,
-                            total_ttc
+                            client_id, project_id,
+                            tva, total_ht, total_ttc
                         )
                     )
 
                     document_id = cursor.lastrowid
 
                     for row in rows:
+
                         conn.execute(
                             f"""
                             INSERT INTO {line_table}
@@ -2154,6 +2452,7 @@ elif menu in ["Factures", "Devis"]:
                         )
 
                 st.success("Document enregistré.")
+
             except sqlite3.IntegrityError:
                 st.error("Numéro déjà utilisé.")
 
@@ -2171,10 +2470,10 @@ elif menu in ["Factures", "Devis"]:
     )
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, document_table)
 
 
@@ -2183,10 +2482,10 @@ elif menu in ["Factures", "Devis"]:
 # ==================================================
 
 elif menu == "Paiements":
+
     invoices = query("""
         SELECT id, numero
-        FROM factures
-        ORDER BY id DESC
+        FROM factures ORDER BY id DESC
     """)
 
     invoice_options = {
@@ -2195,21 +2494,27 @@ elif menu == "Paiements":
     }
 
     if not invoice_options:
+
         st.info("Ajoutez d'abord une facture.")
+
     else:
+
         with st.form("payment_form"):
+
             selected = st.selectbox(
-                "Facture",
-                list(invoice_options)
+                "Facture", list(invoice_options)
             )
+
             payment_date = st.date_input("Date")
+
             amount = st.number_input(
-                "Montant reçu",
-                min_value=0.01
+                "Montant reçu", min_value=0.01
             )
+
             note = st.text_input("Note")
 
             if st.form_submit_button("Enregistrer"):
+
                 invoice_id = invoice_options[selected]
 
                 total = float(
@@ -2223,16 +2528,20 @@ elif menu == "Paiements":
                     query(
                         """
                         SELECT COALESCE(SUM(montant), 0)
-                        FROM paiements
-                        WHERE facture_id=?
+                        FROM paiements WHERE facture_id=?
                         """,
                         (invoice_id,)
                     ).iloc[0, 0]
                 )
 
                 if amount > total - paid + 0.001:
-                    st.error("Montant supérieur au solde.")
+
+                    st.error(
+                        "Montant supérieur au solde."
+                    )
+
                 else:
+
                     execute(
                         """
                         INSERT INTO paiements
@@ -2242,10 +2551,10 @@ elif menu == "Paiements":
                         (
                             invoice_id,
                             payment_date.isoformat(),
-                            amount,
-                            note
+                            amount, note
                         )
                     )
+
                     st.rerun()
 
     data = query("""
@@ -2258,11 +2567,458 @@ elif menu == "Paiements":
     """)
 
     st.dataframe(
-        data,
-        hide_index=True,
+        data, hide_index=True,
         use_container_width=True
     )
+
     export_excel(data, "paiements")
+
+
+# ==================================================
+# SITUATIONS DE TRAVAUX
+# ==================================================
+
+elif menu == "Situations de Travaux":
+
+    st.subheader("Marchés & Contrats")
+
+    projects = query(
+        "SELECT id, nom FROM projets ORDER BY nom"
+    )
+
+    if projects.empty:
+
+        st.info(
+            "Ajoutez d'abord un projet dans Projets."
+        )
+
+    else:
+
+        project_options = {
+            row.nom: int(row.id)
+            for row in projects.itertuples()
+        }
+
+        project_name = st.selectbox(
+            "Projet", list(project_options)
+        )
+
+        project_id = project_options[project_name]
+
+        with st.expander("Nouveau marché"):
+
+            with st.form("new_marche"):
+
+                numero = st.text_input("N° du marché")
+                objet = st.text_input("Objet")
+                owner = st.text_input("Maître d'ouvrage")
+
+                market_tva = st.number_input(
+                    "TVA du marché (%)",
+                    min_value=0.0,
+                    max_value=100.0,
+                    value=9.0
+                )
+
+                if st.form_submit_button("Créer le marché"):
+
+                    if numero.strip():
+
+                        try:
+
+                            execute(
+                                """
+                                INSERT INTO marches
+                                (projet_id, numero, objet,
+                                 maitre_ouvrage, tva)
+                                VALUES (?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    project_id,
+                                    numero.strip(),
+                                    objet, owner, market_tva
+                                )
+                            )
+
+                            st.rerun()
+
+                        except sqlite3.IntegrityError:
+                            st.error("Marché déjà existant.")
+
+        markets = query(
+            """
+            SELECT id, numero
+            FROM marches
+            WHERE projet_id=?
+            ORDER BY id
+            """,
+            (project_id,)
+        )
+
+        if not markets.empty:
+
+            market_options = {
+                row.numero: int(row.id)
+                for row in markets.itertuples()
+            }
+
+            market_name = st.selectbox(
+                "Marché", list(market_options)
+            )
+
+            market_id = market_options[market_name]
+
+            market = query(
+                "SELECT * FROM marches WHERE id=?",
+                (market_id,)
+            ).iloc[0]
+
+            st.subheader("Bordereau des travaux")
+
+            with st.expander("Ajouter un poste"):
+
+                with st.form("new_poste"):
+
+                    lot = st.text_input("Lot")
+
+                    designation = st.text_input(
+                        "Désignation"
+                    )
+
+                    unite = st.selectbox(
+                        "Unité", UNITES
+                    )
+
+                    qte = st.number_input(
+                        "Quantité prévue",
+                        min_value=0.0
+                    )
+
+                    pu = st.number_input(
+                        "Prix unitaire HT",
+                        min_value=0.0
+                    )
+
+                    if st.form_submit_button("Ajouter"):
+
+                        if designation.strip():
+
+                            execute(
+                                """
+                                INSERT INTO postes_marche
+                                (marche_id, lot, designation,
+                                 unite, qte_prevue, pu_ht)
+                                VALUES (?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    market_id, lot,
+                                    designation, unite, qte, pu
+                                )
+                            )
+
+                            st.rerun()
+
+            postes = query(
+                """
+                SELECT *
+                FROM postes_marche
+                WHERE marche_id=?
+                ORDER BY id
+                """,
+                (market_id,)
+            )
+
+            if not postes.empty:
+
+                st.dataframe(
+                    postes[
+                        [
+                            "lot", "designation", "unite",
+                            "qte_prevue", "pu_ht"
+                        ]
+                    ],
+                    hide_index=True,
+                    use_container_width=True
+                )
+
+                situations = query(
+                    """
+                    SELECT id, numero, date_arrete
+                    FROM situations_travaux
+                    WHERE marche_id=?
+                    ORDER BY numero
+                    """,
+                    (market_id,)
+                )
+
+                next_number = (
+                    int(situations.numero.max()) + 1
+                    if not situations.empty else 1
+                )
+
+                st.subheader(
+                    f"Situation N° {next_number:02d}"
+                )
+
+                previous = query(
+                    """
+                    SELECT
+                        p.id,
+                        COALESCE(SUM(q.qte_mois), 0)
+                            AS q_precedente
+                    FROM postes_marche p
+                    LEFT JOIN quantites_situation q
+                        ON q.poste_id=p.id
+                    WHERE p.marche_id=?
+                    GROUP BY p.id
+                    """,
+                    (market_id,)
+                )
+
+                previous_map = dict(
+                    zip(
+                        previous.id,
+                        previous.q_precedente
+                    )
+                )
+
+                lines = []
+
+                for item in postes.itertuples():
+
+                    lines.append({
+                        "Poste ID": int(item.id),
+                        "Lot": item.lot,
+                        "Désignation": item.designation,
+                        "Unité": item.unite,
+                        "Prévu": float(item.qte_prevue),
+                        "Précédent": float(
+                            previous_map.get(item.id, 0)
+                        ),
+                        "Du mois": 0.0,
+                        "P.U. HT": float(item.pu_ht)
+                    })
+
+                editor = st.data_editor(
+                    pd.DataFrame(lines),
+                    hide_index=True,
+                    use_container_width=True,
+                    disabled=[
+                        "Poste ID", "Lot",
+                        "Désignation", "Unité",
+                        "Prévu", "Précédent", "P.U. HT"
+                    ],
+                    key=f"situation_{market_id}_{next_number}"
+                )
+
+                editor["Du mois"] = pd.to_numeric(
+                    editor["Du mois"],
+                    errors="coerce"
+                )
+
+                if (
+                    editor["Du mois"].isna().any()
+                    or (editor["Du mois"] < 0).any()
+                ):
+
+                    st.error("Quantités invalides.")
+
+                else:
+
+                    editor["Cumulé"] = (
+                        editor["Précédent"]
+                        + editor["Du mois"]
+                    )
+
+                    editor["Montant du mois"] = (
+                        editor["Du mois"]
+                        * editor["P.U. HT"]
+                    )
+
+                    editor["Montant cumulé"] = (
+                        editor["Cumulé"]
+                        * editor["P.U. HT"]
+                    )
+
+                    if (
+                        editor["Cumulé"] > editor["Prévu"]
+                    ).any():
+
+                        st.warning(
+                            "Certaines quantités dépassent "
+                            "les quantités prévues."
+                        )
+
+                    ht = float(
+                        editor["Montant du mois"].sum()
+                    )
+
+                    tva = float(market.tva)
+                    ttc = ht * (1 + tva / 100)
+
+                    c1, c2, c3 = st.columns(3)
+
+                    c1.metric("HT du mois", money(ht))
+                    c2.metric("TVA", f"{tva:g} %")
+                    c3.metric("TTC du mois", money(ttc))
+
+                    st.subheader("Verso - Déductions")
+
+                    c1, c2 = st.columns(2)
+
+                    avance = c1.number_input(
+                        "Remboursement avances",
+                        min_value=0.0
+                    )
+
+                    retenue = c2.number_input(
+                        "Retenue de garantie",
+                        min_value=0.0
+                    )
+
+                    penalites = c1.number_input(
+                        "Pénalités",
+                        min_value=0.0
+                    )
+
+                    autres = c2.number_input(
+                        "Autres déductions",
+                        min_value=0.0
+                    )
+
+                    net = (
+                        ttc - avance - retenue
+                        - penalites - autres
+                    )
+
+                    st.metric(
+                        "Net indicatif à payer",
+                        money(net)
+                    )
+
+                    st.warning(
+                        "Vérifiez les conditions du marché "
+                        "avant émission officielle."
+                    )
+
+                    if st.button(
+                        "Enregistrer la situation",
+                        type="primary"
+                    ):
+
+                        try:
+
+                            with connect() as conn:
+
+                                cursor = conn.execute(
+                                    """
+                                    INSERT INTO situations_travaux
+                                    (marche_id, numero, date_arrete,
+                                     avance, retenue,
+                                     penalites, autres)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        market_id,
+                                        next_number,
+                                        date.today().isoformat(),
+                                        avance, retenue,
+                                        penalites, autres
+                                    )
+                                )
+
+                                situation_id = cursor.lastrowid
+
+                                for _, row in editor.iterrows():
+
+                                    conn.execute(
+                                        """
+                                        INSERT INTO quantites_situation
+                                        (situation_id, poste_id, qte_mois)
+                                        VALUES (?, ?, ?)
+                                        """,
+                                        (
+                                            situation_id,
+                                            int(row["Poste ID"]),
+                                            float(row["Du mois"])
+                                        )
+                                    )
+
+                            st.success(
+                                "Situation enregistrée."
+                            )
+
+                            st.rerun()
+
+                        except sqlite3.IntegrityError:
+                            st.error("Situation déjà existante.")
+
+                    summary = pd.DataFrame([{
+                        "Situation": next_number,
+                        "Montant HT": ht,
+                        "TVA %": tva,
+                        "Montant TTC": ttc,
+                        "Avances": avance,
+                        "Retenue": retenue,
+                        "Pénalités": penalites,
+                        "Autres": autres,
+                        "Net indicatif": net
+                    }])
+
+                    output = BytesIO()
+
+                    with pd.ExcelWriter(
+                        output,
+                        engine="openpyxl"
+                    ) as writer:
+
+                        editor.to_excel(
+                            writer,
+                            sheet_name="Attachement",
+                            index=False
+                        )
+
+                        editor.to_excel(
+                            writer,
+                            sheet_name="Décompte provisoire",
+                            index=False
+                        )
+
+                        summary.to_excel(
+                            writer,
+                            sheet_name="Situation",
+                            index=False
+                        )
+
+                        summary.to_excel(
+                            writer,
+                            sheet_name="Verso",
+                            index=False
+                        )
+
+                    st.download_button(
+                        "Télécharger Situation Excel",
+                        output.getvalue(),
+                        file_name=(
+                            f"situation_{next_number:02d}.xlsx"
+                        ),
+                        mime=(
+                            "application/vnd.openxmlformats-officedocument."
+                            "spreadsheetml.sheet"
+                        )
+                    )
+
+                if not situations.empty:
+
+                    st.subheader(
+                        "Situations enregistrées"
+                    )
+
+                    st.dataframe(
+                        situations,
+                        hide_index=True,
+                        use_container_width=True
+                    )
 
 
 # ==================================================
@@ -2270,6 +3026,7 @@ elif menu == "Paiements":
 # ==================================================
 
 elif menu == "Rapports":
+
     sources = {
         "Factures": ("factures", "ttc"),
         "Achats": ("achats", "montant"),
@@ -2280,6 +3037,7 @@ elif menu == "Rapports":
     totals = {}
 
     for label, (table, column) in sources.items():
+
         totals[label] = float(
             query(
                 f"""
@@ -2292,9 +3050,9 @@ elif menu == "Rapports":
     cols = st.columns(4)
 
     for col, (label, value) in zip(
-        cols,
-        totals.items()
+        cols, totals.items()
     ):
+
         col.metric(label, money(value))
 
     st.warning(
@@ -2321,19 +3079,72 @@ elif menu == "Rapports":
 # ==================================================
 
 elif menu == "Paramètres":
-    if LOGO.exists():
-        st.image(str(LOGO), width=250)
 
     st.subheader("Informations de l'entreprise")
 
-    for label, value in COMPANY.items():
-        st.text_input(
-            label.upper(),
-            value=value,
-            disabled=True
+    if LOGO.exists():
+        st.image(str(LOGO), width=230)
+
+    with st.form("company_settings"):
+
+        name = st.text_input(
+            "Raison sociale",
+            value=COMPANY["name"]
         )
 
+        activity = st.text_input(
+            "Activité",
+            value=COMPANY["activity"]
+        )
+
+        address = st.text_area(
+            "Adresse",
+            value=COMPANY["address"]
+        )
+
+        rc = st.text_input(
+            "RC", value=COMPANY["rc"]
+        )
+
+        nif = st.text_input(
+            "NIF", value=COMPANY["nif"]
+        )
+
+        nis = st.text_input(
+            "NIS", value=COMPANY["nis"]
+        )
+
+        bp = st.text_input(
+            "BP", value=COMPANY["bp"]
+        )
+
+        submitted = st.form_submit_button(
+            "Enregistrer les modifications",
+            use_container_width=True
+        )
+
+        if submitted:
+
+            COMPANY.update({
+                "name": name,
+                "activity": activity,
+                "address": address,
+                "rc": rc,
+                "nif": nif,
+                "nis": nis,
+                "bp": bp
+            })
+
+            save_company()
+
+            st.success(
+                "Informations enregistrées."
+            )
+
+            st.rerun()
+
     st.divider()
+
     st.subheader("Sauvegarde")
 
     st.warning(
@@ -2353,9 +3164,10 @@ elif menu == "Paramètres":
 # FOOTER
 # ==================================================
 
-st.divider()
-
-st.caption(
-    "AK BATICOM ERP PRO | "
-    "EURL AK BATICOM | Gestion privée"
-)
+st.markdown("""
+<div class="ak-footer">
+    AK BATICOM ERP PRO |
+    EURL AK BATICOM |
+    Gestion privée
+</div>
+""", unsafe_allow_html=True)
